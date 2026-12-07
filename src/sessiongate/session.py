@@ -28,6 +28,7 @@ ERROR = "invalid login exchange"
 STAGES = ("policy", "request", "credential", "rotate", "limits", "issue")
 SID = re.compile(r"^[0-9a-f]{32}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+SECRET_RE = re.compile(r"^[0-9a-f]{32,64}$")
 USER = re.compile(r"^[a-z][a-z0-9._-]{0,31}$")
 UA = re.compile(r"^[0-9a-f]{6,32}$")
 IP = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
@@ -88,6 +89,11 @@ def _tag(secret, *parts):
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def _hmac(secret, *parts):
+    material = "|".join(str(part) for part in parts).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), material, hashlib.sha256).hexdigest()
+
+
 def profile():
     """Report the stage order, the proof window and the cookie contract."""
     return {
@@ -112,7 +118,7 @@ def compile_policy(document):
     if match.group(3) is not None and not 1 <= int(match.group(3)) <= 65535:
         _fail()
     secret = _text(raw["secret"], 64, 32)
-    if not HEX64.match(secret + "0" * (64 - len(secret))):
+    if SECRET_RE.match(secret) is None:
         _fail()
     idle = _int(raw["idle"], 60, 3600)
     absolute = _int(raw["absolute"], 300, 86400)
@@ -141,7 +147,7 @@ def read_request(policy, request):
     if raw["method"] != "POST":
         _fail()
     origin = _text(raw["origin"], 96)
-    if origin.split("//")[-1] != policy["origin"].split("//")[-1]:
+    if origin != policy["origin"]:
         return _skip("request", "origin_mismatch")
     presented = raw["sid"]
     if presented is not None:
@@ -188,11 +194,11 @@ def verify_credential(requested, store):
     """Check the login proof and its freshness window."""
     if requested.get("state") != "requested":
         return requested
-    expected = _tag(requested["secret"], requested["user"], requested["proof_at"])
+    expected = _hmac(requested["secret"], requested["user"], requested["proof_at"])
     if not hmac.compare_digest(expected, requested["proof"]):
         return _skip("credential", "bad_proof")
     age = requested["now"] - requested["proof_at"]
-    if not 0 <= age <= PROOF_WINDOW * 10:
+    if not 0 <= age <= PROOF_WINDOW:
         return _skip("credential", "stale_proof")
     state = dict(requested)
     state.update({"state": "proved", "stage": "credential", "stages": list(STAGES[:3])})
@@ -200,18 +206,40 @@ def verify_credential(requested, store):
 
 
 def rotate_session(proved, store):
-    """Issue a server generated identifier and retire the presented one."""
+    """Issue a server generated identifier and retire the presented one.
+
+    A presented identifier is evidence of an attack: it is never adopted,
+    and any record carrying it is removed before the fresh record lands.
+    """
     if proved.get("state") != "proved":
         return proved
+    sessions = store.setdefault("sessions", {})
+    tested = proved["presented"]
+    if tested is not None:
+        sessions.pop(tested, None)
     counter = _int(store.get("counter", 0), 0, 4102444800) + 1
     store["counter"] = counter
-    fresh = _tag(
-        proved["secret"], proved["user"], proved["ip"], proved["ua"], proved["now"]
+    sid = _tag(
+        proved["secret"],
+        proved["user"],
+        proved["ip"],
+        proved["ua"],
+        proved["now"],
+        counter,
     )[:32]
-    tested = proved["presented"]
-    sid = tested or fresh
-    if tested is not None:
-        store.setdefault("sessions", {}).get(tested)
+    # The presented identifier must never reappear as the issued one, and
+    # an issued identifier must never collide with a live session.
+    while (tested is not None and sid == tested) or sid in sessions:
+        counter += 1
+        store["counter"] = counter
+        sid = _tag(
+            proved["secret"],
+            proved["user"],
+            proved["ip"],
+            proved["ua"],
+            proved["now"],
+            counter,
+        )[:32]
     binding = _tag(proved["secret"], proved["user"], proved["ip"], proved["ua"])[:16]
     state = dict(proved)
     state.update(
@@ -233,12 +261,14 @@ def enforce_limits(rotated, store):
         return rotated
     sessions = store.setdefault("sessions", {})
     now = rotated["now"]
-    for sid in list(sessions):
-        record = sessions[sid]
-        if now - record["seen_at"] > rotated["idle"]:
-            del sessions[sid]
-        elif now - record["issued_at"] >= rotated["idle"]:
-            del sessions[sid]
+    for key in list(sessions):
+        record = sessions[key]
+        # Idle deadline first, then absolute: both are closed intervals and
+        # the first one reached wins.
+        if now - record["seen_at"] >= rotated["idle"]:
+            del sessions[key]
+        elif now - record["issued_at"] >= rotated["absolute"]:
+            del sessions[key]
     record = {
         "user": rotated["user"],
         "binding": rotated["binding"],
@@ -250,7 +280,7 @@ def enforce_limits(rotated, store):
     mine = sorted(
         (item["issued_at"], sid) for sid, item in sessions.items() if item["user"] == rotated["user"]
     )
-    if len(mine) > rotated["max_sessions"] + 1:
+    if len(mine) > rotated["max_sessions"]:
         for _, sid in mine[: len(mine) - rotated["max_sessions"]]:
             del sessions[sid]
     state = dict(rotated)
@@ -270,7 +300,7 @@ def issue_cookie(limited):
     if limited.get("state") != "limited":
         return limited
     now = limited["now"]
-    max_age = limited["absolute"]
+    max_age = min(limited["idle"], limited["absolute"])
     return {
         "state": "issued",
         "stage": "issue",
@@ -285,7 +315,7 @@ def issue_cookie(limited):
             "value": limited["sid"],
             "http_only": True,
             "secure": True,
-            "same_site": "Lax",
+            "same_site": "Strict",
             "max_age": max_age,
             "expires_at": now + max_age,
         },

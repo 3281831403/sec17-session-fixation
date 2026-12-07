@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 
 from sessiongate import (
     STAGES,
@@ -22,7 +23,9 @@ NOW = 1700000000
 
 
 def proof(user="alice", at=NOW - 10):
-    return hashlib.sha256(f"{SECRET}|{user}|{at}".encode("utf-8")).hexdigest()
+    return hmac.new(
+        SECRET.encode("utf-8"), f"{user}|{at}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
 
 
 def policy(**over):
